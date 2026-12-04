@@ -76,6 +76,11 @@ speeding up restore. However, it may increase checkpoint duration, as it
 requires scanning all committed pages to determine if they are zero-filled. Pass
 `--exclude-committed-zero-pages=false` to skip the scan.
 
+On hosts with pages larger than 4 KiB, memory that backs disk-backed files (such
+as tmpfs files) is scanned when saving to a separate pages file even with
+`--exclude-committed-zero-pages=false`: it is saved in 4 KiB blocks, and only
+blocks that contain non-zero bytes are saved.
+
 ### Direct I/O
 
 The `--direct-io` flag of `runsc restore` controls whether gVisor uses
@@ -93,6 +98,20 @@ filesystem containing the pages file supports it. `--direct-io=on` always uses
 
 `runsc checkpoint --direct` likewise uses `O_DIRECT` when writing the pages
 file.
+
+The pages file is read and written in blocks of 4 KiB. If the filesystem
+requires larger alignment for `O_DIRECT`, or if the kernel does not report the
+alignment (`STATX_DIOALIGN`) on a host with pages larger than 4 KiB, the
+following use the page cache instead of `O_DIRECT`:
+
+*   `runsc checkpoint --direct` and `runsc fscheckpoint --direct`;
+*   `runsc restore --direct-io=auto`;
+*   filesystem checkpoints restored with `--fs-restore-direct` or
+    `--direct-io=on`.
+
+`--direct-io=on` remains strict for the pages file of `runsc restore`: it is
+always read with `O_DIRECT`, and the restore fails if a read is not aligned
+enough.
 
 ### Background Restore
 

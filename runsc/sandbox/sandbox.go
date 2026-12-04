@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/fd"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
@@ -798,12 +799,16 @@ func openCheckpointFile(dirFD int, dir, name string, flags int) (*os.File, error
 const pagesFileBlockSize = 4096
 
 // directIOAlignmentOK returns true if O_DIRECT I/O in units of
-// pagesFileBlockSize meets the alignment reported in stx, or if stx does not
-// report it. If read is true, it checks the alignment for reads, which may be
-// smaller than for writes.
-func directIOAlignmentOK(stx *unix.Statx_t, read bool) bool {
+// pagesFileBlockSize meets the alignment reported in stx. If read is true, it
+// checks the alignment for reads, which may be smaller than for writes.
+//
+// If stx does not report the alignment, directIOAlignmentOK returns true only
+// if pagesFileBlockSize is at least pageSize, the host page size: filesystems
+// that support O_DIRECT accept page-aligned I/O in practice, but may reject
+// smaller I/O.
+func directIOAlignmentOK(stx *unix.Statx_t, read bool, pageSize uint64) bool {
 	if stx.Mask&unix.STATX_DIOALIGN == 0 {
-		return true
+		return pagesFileBlockSize >= pageSize
 	}
 	offsetAlign := stx.Dio_offset_align
 	if read && stx.Mask&unix.STATX_DIO_READ_ALIGN != 0 && stx.Dio_read_offset_align != 0 {
@@ -813,15 +818,22 @@ func directIOAlignmentOK(stx *unix.Statx_t, read bool) bool {
 		stx.Dio_mem_align != 0 && pagesFileBlockSize%stx.Dio_mem_align == 0
 }
 
-// directIOAligned returns true if O_DIRECT reads (if read is true) or writes
-// on f in units of pagesFileBlockSize meet f's alignment requirements, or if
-// the kernel does not report them.
-func directIOAligned(f *os.File, read bool) bool {
+// directIOFallbackReason returns "" if O_DIRECT reads (if read is true) or
+// writes on f in units of pagesFileBlockSize meet f's alignment requirements
+// (see directIOAlignmentOK). Otherwise, it returns why f should be accessed
+// through the page cache instead.
+func directIOFallbackReason(f *os.File, read bool) string {
 	var stx unix.Statx_t
 	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_DIOALIGN|unix.STATX_DIO_READ_ALIGN, &stx); err != nil {
-		return true
+		stx = unix.Statx_t{}
 	}
-	return directIOAlignmentOK(&stx, read)
+	if directIOAlignmentOK(&stx, read, uint64(hostarch.PageSize)) {
+		return ""
+	}
+	if stx.Mask&unix.STATX_DIOALIGN == 0 {
+		return fmt.Sprintf("the kernel does not report O_DIRECT alignment, and I/O is in %d-byte blocks, smaller than the %d-byte page size", pagesFileBlockSize, hostarch.PageSize)
+	}
+	return fmt.Sprintf("O_DIRECT needs alignment larger than %d bytes", pagesFileBlockSize)
 }
 
 // clearDirectIO turns off O_DIRECT on f.
@@ -844,10 +856,14 @@ func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, er
 	if directIO != DirectIOOff {
 		pf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY|unix.O_DIRECT)
 		if err == nil {
-			if directIO == DirectIOOn || directIOAligned(pf, true /* read */) {
+			if directIO == DirectIOOn {
 				return pf, nil
 			}
-			log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", path.Join(imagePath, checkpointfiles.PagesFileName), pagesFileBlockSize)
+			reason := directIOFallbackReason(pf, true /* read */)
+			if reason == "" {
+				return pf, nil
+			}
+			log.Infof("PERF: Reading pages file %q through the page cache: %s", path.Join(imagePath, checkpointfiles.PagesFileName), reason)
 			if err := clearDirectIO(pf); err != nil {
 				pf.Close()
 				return nil, fmt.Errorf("turning off O_DIRECT on pages file %q: %w", path.Join(imagePath, checkpointfiles.PagesFileName), err)
@@ -2481,10 +2497,12 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
 		}
 		files = append(files, f)
-		if direct && !directIOAligned(f, false /* read */) {
-			log.Infof("PERF: Writing pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", pagesFilePath, pagesFileBlockSize)
-			if err := clearDirectIO(f); err != nil {
-				return nil, fmt.Errorf("turning off O_DIRECT on checkpoint pages file %q: %w", pagesFilePath, err)
+		if direct {
+			if reason := directIOFallbackReason(f, false /* read */); reason != "" {
+				log.Infof("PERF: Writing pages file %q through the page cache: %s", pagesFilePath, reason)
+				if err := clearDirectIO(f); err != nil {
+					return nil, fmt.Errorf("turning off O_DIRECT on checkpoint pages file %q: %w", pagesFilePath, err)
+				}
 			}
 		}
 	}
@@ -2796,21 +2814,17 @@ func openFSCheckpointLocalFiles(dirFD int, imagePath, prefix string, openFlags i
 	})
 	defer closeCleanup.Clean()
 
-	// Use of O_DIRECT ~requires that I/O operations are aligned to some
-	// unspecified [1] granularity that (as of this writing) is, in practice,
-	// less than or equal to page size. Performance and memory pressure
-	// benefits of O_DIRECT where applicable (avoiding page cache when it won't
-	// be used) scale linearly with file size.
+	// Use of O_DIRECT requires that I/O operations are aligned to a
+	// granularity that depends on the filesystem (see directIOFallbackReason).
+	// Performance and memory pressure benefits of O_DIRECT where applicable
+	// (avoiding page cache when it won't be used) scale linearly with file
+	// size.
 	// - Manifest file: no alignment guarantee, very small size
 	// - Multi-tar files: no alignment guarantee, relatively small size
 	// - Pages metadata file: no alignment guarantee, relatively small size
-	// - Pages file: page-aligned I/O, relatively large size
-	// Thus currently O_DIRECT is only used for pages file.
-	//
-	// [1] Obtainable via STATX_DIOALIGN / STATX_DIO_READ_ALIGN; "support
-	// varies by filesystem". But we don't need to deal with this unless we
-	// start having checkpoints stored on devices where the direct I/O size is
-	// greater than page size.
+	// - Pages file: I/O aligned to pagesFileBlockSize, relatively large size
+	// Thus currently O_DIRECT is only used for pages file, and only if its
+	// alignment requirements are met.
 	//
 	// TODO: NOLINT - If multi-tar or pages metadata files get big, we can
 	// guarantee alignment and enable async I/O by using
@@ -2848,6 +2862,14 @@ func openFSCheckpointLocalFiles(dirFD int, imagePath, prefix string, openFlags i
 		return nil, fmt.Errorf("opening pages file %q: %w", filepath.Join(imagePath, pagesFileName), err)
 	}
 	files[3] = pagesFile
+	if direct {
+		if reason := directIOFallbackReason(pagesFile, openFlags&unix.O_CREAT == 0 /* read */); reason != "" {
+			log.Infof("PERF: Accessing pages file %q through the page cache: %s", filepath.Join(imagePath, pagesFileName), reason)
+			if err := clearDirectIO(pagesFile); err != nil {
+				return nil, fmt.Errorf("turning off O_DIRECT on pages file %q: %w", filepath.Join(imagePath, pagesFileName), err)
+			}
+		}
+	}
 
 	closeCleanup.Release()
 	return files[:], nil

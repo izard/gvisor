@@ -746,6 +746,7 @@ func TestDirectIOAlignmentOK(t *testing.T) {
 	const both = unix.STATX_DIOALIGN | unix.STATX_DIO_READ_ALIGN
 	for _, tc := range []struct {
 		name      string
+		pageSize  uint64 // 64 KiB if 0
 		mask      uint32
 		offset    uint32
 		readAlign uint32
@@ -753,7 +754,9 @@ func TestDirectIOAlignmentOK(t *testing.T) {
 		wantRead  bool
 		wantWrite bool
 	}{
-		{name: "not reported", wantRead: true, wantWrite: true},
+		{name: "not reported, 4 KiB pages", pageSize: 4096, wantRead: true, wantWrite: true},
+		{name: "not reported, 64 KiB pages"},
+		{name: "4 KiB pages, 4 KiB sectors", pageSize: 4096, mask: unix.STATX_DIOALIGN, offset: 4096, mem: 4096, wantRead: true, wantWrite: true},
 		{name: "512-byte sectors", mask: unix.STATX_DIOALIGN, offset: 512, mem: 512, wantRead: true, wantWrite: true},
 		{name: "4 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 4096, mem: 4096, wantRead: true, wantWrite: true},
 		{name: "8 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 8192, mem: 512},
@@ -765,11 +768,15 @@ func TestDirectIOAlignmentOK(t *testing.T) {
 		{name: "read alignment not reported", mask: unix.STATX_DIOALIGN, offset: 65536, readAlign: 4096, mem: 512},
 		{name: "4 KiB reads, 8 KiB memory alignment", mask: both, offset: 65536, readAlign: 4096, mem: 8192},
 	} {
+		pageSize := tc.pageSize
+		if pageSize == 0 {
+			pageSize = 65536
+		}
 		stx := unix.Statx_t{Mask: tc.mask, Dio_offset_align: tc.offset, Dio_read_offset_align: tc.readAlign, Dio_mem_align: tc.mem}
-		if got := directIOAlignmentOK(&stx, true /* read */); got != tc.wantRead {
+		if got := directIOAlignmentOK(&stx, true /* read */, pageSize); got != tc.wantRead {
 			t.Errorf("%s: directIOAlignmentOK(read) = %t, want %t", tc.name, got, tc.wantRead)
 		}
-		if got := directIOAlignmentOK(&stx, false /* read */); got != tc.wantWrite {
+		if got := directIOAlignmentOK(&stx, false /* read */, pageSize); got != tc.wantWrite {
 			t.Errorf("%s: directIOAlignmentOK(write) = %t, want %t", tc.name, got, tc.wantWrite)
 		}
 	}
